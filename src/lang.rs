@@ -467,6 +467,8 @@ mod test {
 
     #[test]
     fn test_default_app_brand_is_rd_and_custom_brand_is_preserved() {
+        use super::*;
+
         assert_eq!(
             replace_app_name("About RustDesk", "About RustDesk", "RustDesk"),
             "About RD"
