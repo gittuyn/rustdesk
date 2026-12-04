@@ -35,7 +35,6 @@ jobs:
     outputs:
       new: ${{ steps.merge.outputs.new }}
       tag: ${{ steps.build.outputs.tag }}
-      dispatched: ${{ steps.dispatch.outputs.dispatched }}
     steps:
       - name: Checkout master with full history
         uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
@@ -192,29 +191,28 @@ jobs:
           } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Trigger the tag build
-        id: dispatch
         if: steps.merge.outputs.new == 'yes' && steps.build.outputs.tag != ''
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           TAG: ${{ steps.build.outputs.tag }}
         run: |
-          set -euo pipefail
-          # A push made with GITHUB_TOKEN does not start workflows, so the tag build is
-          # dispatched explicitly. workflow_dispatch is the documented exception.
-          gh workflow run "Flutter Tag Build" --ref "$TAG"
-          for _ in $(seq 1 20); do
-            sleep 6
-            runs=$(gh run list --workflow "Flutter Tag Build" --limit 20 \
-                     --json headBranch,event,status \
-                     --jq "[.[] | select(.headBranch == \"$TAG\")] | length")
-            if [ "${runs:-0}" -gt 0 ]; then
-              echo "dispatched=yes" >> "$GITHUB_OUTPUT"
-              echo "Flutter Tag Build queued for $TAG"
-              echo "### Build queued" >> "$GITHUB_STEP_SUMMARY"
-              echo "" >> "$GITHUB_STEP_SUMMARY"
-              echo "https://github.com/${{ github.repository }}/actions/workflows/flutter-tag.yml" >> "$GITHUB_STEP_SUMMARY"
-              exit 0
-            fi
-          done
-          echo "::error::The tag build did not appear after dispatch"
-          exit 1
+          {
+            echo "### $TAG queued"
+            echo ""
+            echo "The build runs as the next job of this workflow; the APKs land on"
+            echo "https://github.com/${{ github.repository }}/releases/tag/$TAG"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # Called directly instead of pushing a tag and dispatching a second workflow: a tag push
+  # made with GITHUB_TOKEN starts nothing, and workflow_dispatch is not available to every
+  # token. A reusable workflow call always runs.
+  build:
+    needs: sync
+    if: needs.sync.outputs.new == 'yes' && needs.sync.outputs.tag != ''
+    permissions:
+      contents: write
+    uses: ./.github/workflows/flutter-build.yml
+    secrets: inherit
+    with:
+      upload-artifact: true
+      upload-tag: ${{ needs.sync.outputs.tag }}
+      publish-update-metadata: false
