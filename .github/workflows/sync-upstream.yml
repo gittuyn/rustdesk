@@ -1,0 +1,220 @@
+name: Sync upstream and build RD
+
+# Polls rustdesk/rustdesk, merges new upstream work into this fork, then builds the
+# RD APKs through the existing tag build. A merge conflict stops the run and opens an
+# issue instead of pushing a half-merged tree: the branding touches files upstream also
+# edits, so a conflict is a real decision, not something a script should guess.
+on:
+  schedule:
+    # Forks have scheduled workflows disabled until someone enables them in the
+    # Actions tab, and GitHub pauses them after 60 days without repository activity.
+    - cron: "23 4 * * *"
+  workflow_dispatch:
+    inputs:
+      upstream-ref:
+        description: "Upstream branch or tag to sync"
+        required: true
+        default: "master"
+      force:
+        description: "Build even when the ref is already merged"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+  actions: write
+  issues: write
+
+concurrency:
+  group: rd-sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    outputs:
+      new: ${{ steps.merge.outputs.new }}
+      tag: ${{ steps.build.outputs.tag }}
+      dispatched: ${{ steps.dispatch.outputs.dispatched }}
+    steps:
+      - name: Checkout master with full history
+        uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4
+        with:
+          ref: master
+          # A merge needs the common ancestor, so a shallow clone is not enough.
+          fetch-depth: 0
+
+      - name: Merge the upstream ref
+        id: merge
+        env:
+          REF: ${{ inputs.upstream-ref }}
+          FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          ref="${REF:-master}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git remote add upstream https://github.com/rustdesk/rustdesk.git 2>/dev/null || true
+
+          if git fetch --no-tags upstream "refs/heads/$ref"; then
+            echo "fetched upstream branch $ref"
+          elif git fetch --no-tags upstream "refs/tags/$ref"; then
+            echo "fetched upstream tag $ref"
+          else
+            echo "::error::upstream has neither a branch nor a tag named $ref"
+            exit 1
+          fi
+
+          sha=$(git rev-parse FETCH_HEAD)
+          echo "upstream=$sha" >> "$GITHUB_OUTPUT"
+
+          if git merge-base --is-ancestor "$sha" HEAD && [ "${FORCE:-false}" != "true" ]; then
+            echo "Upstream $ref ($sha) is already merged into master"
+            echo "new=no" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          echo "new=yes" >> "$GITHUB_OUTPUT"
+
+          if git merge --no-edit "$sha"; then
+            echo "Upstream $ref merged cleanly"
+            exit 0
+          fi
+
+          # Collect the conflicted paths before aborting: the abort clears the index.
+          git diff --name-only --diff-filter=U | sort -u > "$RUNNER_TEMP/conflicts.txt" || true
+          git merge --abort || true
+          {
+            echo "### Merge conflict"
+            echo ""
+            echo "Upstream \`$ref\` at \`$sha\` does not merge into this fork. Nothing was pushed."
+            echo ""
+            echo "Conflicting files:"
+            echo ""
+            sed 's/^/    /' "$RUNNER_TEMP/conflicts.txt" 2>/dev/null || echo "    (none reported)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "new=conflict" >> "$GITHUB_OUTPUT"
+
+      - name: Open an issue for the conflict
+        if: steps.merge.outputs.new == 'conflict'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          body="$RUNNER_TEMP/body.md"
+          {
+            echo "Upstream \`${{ inputs.upstream-ref || 'master' }}\` at \`${{ steps.merge.outputs.upstream }}\` conflicts with the RD branding."
+            echo ""
+            echo "Nothing was pushed and no APK was built."
+            echo ""
+            echo "Resolve it locally, then re-run this workflow:"
+            echo ""
+            echo '```'
+            echo 'git fetch upstream'
+            echo 'git merge upstream/master'
+            echo '# resolve, keeping the RD changes (see NOTICE and src/common.rs apply_app_brand)'
+            echo 'git push origin master'
+            echo '```'
+            echo ""
+            echo "Conflicting files:"
+            echo ""
+            echo '```'
+            cat "$RUNNER_TEMP/conflicts.txt" 2>/dev/null || echo "(none reported)"
+            echo '```'
+          } > "$body"
+          gh issue create \
+            --title "Upstream merge conflict on ${{ inputs.upstream-ref || 'master' }}" \
+            --body-file "$body" || echo "::warning::could not open an issue"
+          echo "::error::Merge conflict; see the run summary for the conflicting files"
+          exit 1
+
+      - name: Verify the RD branding survived the merge
+        if: steps.merge.outputs.new == 'yes'
+        run: |
+          set -euo pipefail
+          bad=0
+          check() { if ! eval "$1"; then echo "::error::$2"; bad=1; fi; }
+
+          check "grep -q 'pub const APP_BRAND: &str = \"RD\";' src/common.rs" \
+                "src/common.rs no longer defines APP_BRAND"
+          check "grep -q 'apply_app_brand();' src/common.rs" \
+                "apply_app_brand() is no longer called"
+          check "grep -q 'namespace \"com.gittuyn.rd\"' flutter/android/app/build.gradle" \
+                "the Android namespace is no longer com.gittuyn.rd"
+          check "grep -q 'applicationId \"com.gittuyn.rd\"' flutter/android/app/build.gradle" \
+                "the application id is no longer com.gittuyn.rd"
+          check "grep -q 'android:scheme=\"rd\"' flutter/android/app/src/main/AndroidManifest.xml" \
+                "the rd:// scheme is gone from the manifest"
+          check "test ! -d flutter/android/app/src/main/kotlin/com/carriez" \
+                "the upstream com.carriez package returned"
+          check "grep -q 'replace_app_name' src/lang.rs" \
+                "src/lang.rs no longer rewrites the app name"
+          check "grep -q 'RD-' .github/workflows/flutter-build.yml" \
+                "the workflow no longer names the artifacts RD-*"
+
+          if [ "$bad" = 1 ]; then
+            echo "The merge dropped part of the RD branding. Nothing was pushed."
+            exit 1
+          fi
+          echo "RD branding intact"
+
+      - name: Push master and tag the build
+        id: build
+        if: steps.merge.outputs.new == 'yes'
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
+          version=${version:-0.0.0}
+          short=$(git rev-parse --short=7 HEAD)
+          tag="RD-$version-$short"
+
+          if git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            if [ "${{ inputs.force }}" != "true" ]; then
+              echo "Tag $tag already exists; nothing to build"
+              echo "tag=$tag" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            echo "Tag $tag exists and force was requested; rebuilding it"
+          fi
+
+          git push origin HEAD:master
+
+          if ! git rev-parse -q --verify "refs/tags/$tag" >/dev/null; then
+            git tag -a "$tag" -m "RD $version from upstream ${{ steps.merge.outputs.upstream }}"
+            git push origin "refs/tags/$tag"
+          fi
+
+          echo "tag=$tag" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Building $tag"
+            echo ""
+            echo "- upstream: \`${{ steps.merge.outputs.upstream }}\`"
+            echo "- version: \`$version\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Trigger the tag build
+        id: dispatch
+        if: steps.merge.outputs.new == 'yes' && steps.build.outputs.tag != ''
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.build.outputs.tag }}
+        run: |
+          set -euo pipefail
+          # A push made with GITHUB_TOKEN does not start workflows, so the tag build is
+          # dispatched explicitly. workflow_dispatch is the documented exception.
+          gh workflow run "Flutter Tag Build" --ref "$TAG"
+          for _ in $(seq 1 20); do
+            sleep 6
+            runs=$(gh run list --workflow "Flutter Tag Build" --limit 20 \
+                     --json headBranch,event,status \
+                     --jq "[.[] | select(.headBranch == \"$TAG\")] | length")
+            if [ "${runs:-0}" -gt 0 ]; then
+              echo "dispatched=yes" >> "$GITHUB_OUTPUT"
+              echo "Flutter Tag Build queued for $TAG"
+              echo "### Build queued" >> "$GITHUB_STEP_SUMMARY"
+              echo "" >> "$GITHUB_STEP_SUMMARY"
+              echo "https://github.com/${{ github.repository }}/actions/workflows/flutter-tag.yml" >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+          done
+          echo "::error::The tag build did not appear after dispatch"
+          exit 1
