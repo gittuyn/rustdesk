@@ -42,9 +42,11 @@ concurrency:
 jobs:
   sync:
     runs-on: ubuntu-24.04
-    # A push made with GITHUB_TOKEN starts no workflow, so this only skips a
-    # self-triggered run from a token that could push.
-    if: github.actor != 'github-actions[bot]'
+    # The rewrite below is pushed with a token that can start workflows, so the
+    # run it triggers has to recognise itself and stop.
+    if: >-
+      github.actor != 'github-actions[bot]' &&
+      !startsWith(github.event.head_commit.message, 'RD branding on upstream')
     outputs:
       new: ${{ steps.brand.outputs.new }}
       tag: ${{ steps.tag.outputs.tag }}
@@ -56,6 +58,12 @@ jobs:
           # Both the merge base and the 3-way apply need real history, so a
           # shallow clone is not enough.
           fetch-depth: 0
+          # A GITHUB_TOKEN push cannot touch .github/workflows, and the rewrite
+          # below replaces workflow files with the ones master already carries.
+          # RD_SYNC_TOKEN is a classic PAT with the `workflow` scope; the
+          # GITHUB_TOKEN fallback keeps manual runs working for the branding
+          # verification even when the secret is absent.
+          token: ${{ secrets.RD_SYNC_TOKEN != '' && secrets.RD_SYNC_TOKEN || secrets.GITHUB_TOKEN }}
 
       - name: Keep this workflow across the reset
         # `git reset --hard` below drops every tracked file, including this one.
@@ -210,6 +218,8 @@ jobs:
       - name: Push master and tag the build
         id: tag
         if: steps.brand.outputs.new == 'yes'
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           version=$(sed -n 's/^version *= *"\(.*\)"/\1/p' Cargo.toml | head -1)
@@ -225,7 +235,10 @@ jobs:
             echo "Tag $tag already exists; keeping it"
           else
             git tag -a "$tag" -m "RD $version built from upstream ${{ steps.brand.outputs.upstream }}"
-            git push origin "refs/tags/$tag"
+            # Pushed with GITHUB_TOKEN on purpose: a tag push made with the PAT
+            # would start Flutter Tag Build as well and build everything twice.
+            # The build job below is the only build for this tag.
+            git push "https://x-access-token:${GITHUB_TOKEN}@github.com/${GITHUB_REPOSITORY}.git" "refs/tags/$tag"
           fi
 
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
